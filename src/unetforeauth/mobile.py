@@ -7,7 +7,7 @@ from time import perf_counter_ns
 import numpy as np
 import torch
 
-from .encoding import encode, observed_input, window_errors
+from .encoding import encode, observed_input, protocol_error
 
 
 def export_model(model, c, out, fmt):
@@ -55,7 +55,7 @@ def profile(model, c, repeats):
         d = perf_counter_ns()
         y = encode(raw, c.kind, c.value_range)
         e = perf_counter_ns()
-        (window_errors(out, y) < 0.5).item()
+        (protocol_error(out, y, c.m, c.score_future_weight).double() < 0.5).item()
         f = perf_counter_ns()
         if k >= 3:
             samples.append((np.array([b - a, d - b, e - d, f - e]) * 1e-6).tolist())
@@ -65,7 +65,14 @@ def profile(model, c, repeats):
     # Forecast is an objective, not a shorter sensing period. An overrun in
     # preprocessing + inference also delays a serial post-window scoring path.
     post = np.maximum(0, before - 1000 * c.p / 100) + after
+    stages = ("observed_encode", "network", "reference_encode", "score_and_compare")
+    shares = v.sum(0) / v.sum()
     return {
+        "compute_stage_fractions": dict(zip(stages, shares.tolist())),
+        "gaf_pipeline_compute_fraction": float(shares[0] + shares[2])
+        if c.kind != "raw"
+        else None,
+        "encoding": c.kind,
         "platform": platform.platform(),
         "backend": "eager CPU (not Android)",
         "threads": torch.get_num_threads(),

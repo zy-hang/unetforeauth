@@ -74,3 +74,55 @@ def window_errors(prediction, reference):
             "shape mismatch; implicit broadcasting is not an authentication score"
         )
     return (prediction - reference).square().flatten(1).mean(1)
+
+
+def region_errors(prediction, reference, m):
+    """Per-window MSE and time-cell count for nonempty, disjoint regions.
+
+    Cross terms are kept separate: a learned output need not be symmetric.
+    Counts omit the common channel dimension; p=0 has no future regions.
+    """
+    if prediction.shape != reference.shape or reference.ndim not in (3, 4):
+        raise ValueError("expected equal [B,C,n] or [B,C,n,n] tensors")
+    n = reference.size(-1)
+    if not 0 < m <= n or (reference.ndim == 4 and reference.size(-2) != n):
+        raise ValueError("invalid prefix or non-square image")
+    e = (prediction - reference).square()
+    if e.ndim == 3:
+        chunks = {"observed": e[..., :m], "future": e[..., m:]}
+    else:
+        chunks = {
+            "observed": e[..., :m, :m],
+            "observed_future": e[..., :m, m:],
+            "future_observed": e[..., m:, :m],
+            "future": e[..., m:, m:],
+        }
+    return {
+        key: (a.flatten(1).mean(1), a[0, 0].numel())
+        for key, a in chunks.items()
+        if a.numel()
+    }
+
+
+def weighted_error(regions, future_weight):
+    """Weight every cell touching a future index; normalize by weighted count."""
+    import math
+
+    if not math.isfinite(future_weight) or future_weight < 0:
+        raise ValueError("future weight must be finite and nonnegative")
+    if future_weight == 0:
+        return regions["observed"][0]
+    weights = {
+        k: size * (1 if k == "observed" else future_weight)
+        for k, (_, size) in regions.items()
+    }
+    return sum(regions[k][0] * w for k, w in weights.items()) / sum(weights.values())
+
+
+def protocol_error(pred, ref, m, weight=1.0):
+    # Preserve the exact paper/default reduction and its operating thresholds.
+    return (
+        window_errors(pred, ref)
+        if weight == 1
+        else weighted_error(region_errors(pred, ref, m), weight)
+    )

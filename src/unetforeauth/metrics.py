@@ -93,6 +93,9 @@ def evaluate(genuine, impostor, heldout_legit, folds=5, seed=42, quantile=0.95):
             str(s): decisions(g, i, s * base) for s in (0.9, 0.95, 1.0, 1.05, 1.1)
         },
         "legitimate_only": dict(tau=legit, quantile=quantile, **decisions(g, i, legit)),
+        "legitimate_mean": dict(
+            tau=float(v.mean()), **decisions(g, i, float(v.mean()))
+        ),
     }
 
 

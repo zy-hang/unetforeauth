@@ -2,6 +2,7 @@
 
 import json
 import random
+import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -10,7 +11,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from .data import partition
-from .encoding import training_pair, window_errors
+from .encoding import training_pair, protocol_error, region_errors
 from .metrics import evaluate
 from .model import AuthNet
 
@@ -32,8 +33,16 @@ class Config:
     folds: int = 5
     quantile: float = 0.95
     train_volume: int | None = None
+    loss_future_weight: float = 1.0
+    score_future_weight: float = 1.0
+    separate_calibration: bool = False
 
     def check(self):
+        if not all(
+            math.isfinite(w) and w >= 0
+            for w in (self.loss_future_weight, self.score_future_weight)
+        ):
+            raise ValueError("region weights must be finite and nonnegative")
         if not (1 <= self.m and self.p >= 0 and 16 <= self.m + self.p <= 200):
             raise ValueError("require m>0, p>=0, 16<=m+p<=200 (four pooling stages)")
         if (
@@ -70,7 +79,9 @@ def dump(path, obj):
     )
 
 
-def pass_epoch(model, loader, c, device, optimizer=None):
+def pass_epoch(
+    model, loader, c, device, optimizer=None, *, evaluation=False, diagnostics=None
+):
     train = optimizer is not None
     model.train(train)
     errors = []
@@ -79,7 +90,20 @@ def pass_epoch(model, loader, c, device, optimizer=None):
             x, y = training_pair(raw.to(device), c.m, c.kind, c.value_range)
             if train:
                 optimizer.zero_grad(set_to_none=True)
-            err = window_errors(model(x), y)
+            pred = model(x)
+            err = protocol_error(
+                pred,
+                y,
+                c.m,
+                c.score_future_weight if evaluation else c.loss_future_weight,
+            )
+            if diagnostics is not None:
+                for name, (values, cells) in region_errors(pred, y, c.m).items():
+                    row = diagnostics.setdefault(
+                        name, {"sum": 0.0, "windows": 0, "cells_per_axis": cells}
+                    )
+                    row["sum"] += values.detach().double().sum().item()
+                    row["windows"] += len(values)
             loss = err.mean()
             if not torch.isfinite(loss):
                 raise FloatingPointError(
@@ -98,7 +122,9 @@ def fit_user(users, owner, c, device, out):
     torch.manual_seed(c.seed)
     random.seed(c.seed)
     np.random.seed(c.seed)
-    split = partition(users, owner, c.seed, c.train_volume, c.folds)
+    split = partition(
+        users, owner, c.seed, c.train_volume, c.folds, c.separate_calibration
+    )
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False)
     dump(out / "split.json", split)
@@ -152,12 +178,28 @@ def fit_user(users, owner, c, device, out):
     model.load_state_dict(
         torch.load(out / "model.pt", map_location=device, weights_only=True)["state"]
     )
+    calibration_split = "calibration" if c.separate_calibration else "validation"
+    regions = {k: {} for k in ("genuine", "impostor", calibration_split)}
     gs, is_, vs = [
-        pass_epoch(model, loader(k), c, device)
-        for k in ("genuine", "impostor", "validation")
+        pass_epoch(model, loader(k), c, device, evaluation=True, diagnostics=regions[k])
+        for k in regions
     ]
-    np.savez(out / "scores.npz", genuine=gs, impostor=is_, validation=vs)
+    for group in regions.values():
+        for row in group.values():
+            row["mean_mse"] = row.pop("sum") / row["windows"]
+    dump(out / "regions.json", regions)
+    np.savez(out / "scores.npz", genuine=gs, impostor=is_, **{calibration_split: vs})
     result = evaluate(gs, is_, vs, c.folds, c.seed, c.quantile)
+    result["protocol"] = dict(
+        checkpoint_selection_weight=c.loss_future_weight,
+        scoring_weight=c.score_future_weight,
+        calibration_split=calibration_split,
+        calibration_count=len(vs),
+        shares_early_stop_set=not c.separate_calibration,
+        calibration_score_sd=float(np.std(vs, dtype=np.float64, ddof=1))
+        if len(vs) > 1
+        else None,
+    )
     result["owner"] = owner
     result["parameters"] = sum(p.numel() for p in model.parameters())
     result["best_validation_mse"] = best

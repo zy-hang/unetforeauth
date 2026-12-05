@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .encoding import encode, observed_input, window_errors
+from .encoding import encode, observed_input, protocol_error
 
 
 @dataclass(frozen=True)
@@ -37,7 +37,7 @@ def begin(model, prefix, future, kind="gasf", value_range="unit"):
 
 
 @torch.inference_mode()
-def finish(pending, later, tau):
+def finish(pending, later, tau, *, score_future_weight=1.0):
     """At t2, score the prediction against the completed current window.
     Session routing and timestamp continuity are caller responsibilities. Return
     a decision, never lock a real device. This is not a freshness protocol.
@@ -50,5 +50,10 @@ def finish(pending, later, tau):
     ):
         raise ValueError("incomplete/nonfinite continuation or threshold")
     full = torch.cat([pending.prefix, later], dim=1)
-    err = window_errors(pending.output, encode(full, pending.kind, pending.value_range))
+    err = protocol_error(
+        pending.output,
+        encode(full, pending.kind, pending.value_range),
+        pending.prefix.size(1),
+        score_future_weight,
+    )
     return err, err.double() < tau

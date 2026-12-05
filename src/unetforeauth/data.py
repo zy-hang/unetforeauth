@@ -2,6 +2,7 @@
 
 import csv
 import hashlib
+import json
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +17,7 @@ def rng_for(seed, *parts):
     )
 
 
-def read_session(path, fs=100):
+def read_session(path, fs=100, checks=None):
     """CSV is already aligned at fs; optional seconds timestamps are checked.
     Do not interpolate long gaps or concatenate unrelated activities silently.
     With no timestamps, alignment and cadence are a responsibility of the caller.
@@ -40,6 +41,8 @@ def read_session(path, fs=100):
         raise ValueError(
             f"{path.name}: timestamp discontinuity; align/resample before import"
         )
+    if checks is not None:
+        checks.append(bool(len(times) >= 2))
     return x
 
 
@@ -51,12 +54,13 @@ def pack(data_root, out, capacity=3000, fs=100):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False)
     files = 0
+    checks = []
     for folder in sorted(Path(data_root).iterdir()):
         if not folder.is_dir():
             continue
         blocks, remaining = [], capacity
         for session in sorted(folder.glob("*.csv")):
-            x = read_session(session, fs)
+            x = read_session(session, fs, checks)
             k = min(len(x) // 200, remaining)
             if k:
                 blocks.append(x[: k * 200].reshape(k, 200, 6))
@@ -70,6 +74,20 @@ def pack(data_root, out, capacity=3000, fs=100):
             files += 1
     if files == 0:
         raise ValueError("no sessions with a complete 200-sample window")
+    (out / "source.json").write_text(
+        json.dumps(
+            {
+                "source": "user_sessions",
+                "grid_hz": fs,
+                "subjects_retained": files,
+                "sessions_read": len(checks),
+                "sessions_timestamp_checked": sum(checks),
+                "cadence_check": "timestamps checked within 20% where supplied; otherwise assumed",
+            },
+            indent=2,
+        )
+        + "\n"
+    )
 
 
 def load_users(root):
@@ -89,7 +107,9 @@ def load_users(root):
     return users
 
 
-def partition(users, owner, seed=42, train_volume=None, folds=5):
+def partition(
+    users, owner, seed=42, train_volume=None, folds=5, separate_calibration=False
+):
     """IDs, not image tensors. Split before truncating/encoding for fair ablations.
 
     Enrollment is 80%, with 10% of enrollment reserved for early stopping.
@@ -99,15 +119,23 @@ def partition(users, owner, seed=42, train_volume=None, folds=5):
     """
     ix = rng_for(seed, owner, "owner").permutation(len(users[owner]))
     n_enroll = 4 * len(ix) // 5 if train_volume is None else train_volume
-    if n_enroll > 4 * len(ix) // 5 or n_enroll < 3:
-        raise ValueError("insufficient genuine data for requested enrollment volume")
+    if n_enroll > 4 * len(ix) // 5:
+        raise ValueError(
+            f"enrollment volume {n_enroll} exceeds the 80% enrollment pool ({4 * len(ix) // 5})"
+        )
+    if n_enroll < 3:
+        raise ValueError(
+            "enrollment split too small: need at least 3 genuine windows before reserving early-stop/calibration data"
+        )
     # Use a fixed disjoint test reservoir even when enrollment volume changes.
     cut = 4 * len(ix) // 5
     test = ix[cut:] if train_volume is None else ix[cut : cut + n_enroll // 4]
     n_val = max(1, round(n_enroll * 0.1))
     n_pos = len(test) - len(test) % 2
     if n_pos // 2 < folds:
-        raise ValueError("need at least two genuine test windows per threshold fold")
+        raise ValueError(
+            f"test split too small: {n_pos} usable genuine windows; {folds} folds at 2:1 require at least {2 * folds} genuine windows"
+        )
     neg = [(u, i) for u in sorted(users) if u != owner for i in range(len(users[u]))]
     if len(neg) < n_pos // 2:
         raise ValueError(
@@ -117,8 +145,18 @@ def partition(users, owner, seed=42, train_volume=None, folds=5):
         len(neg), n_pos // 2, replace=False
     )
     refs = lambda ids: [(owner, int(i)) for i in ids]
+    offset = n_val if separate_calibration else 0
+    if n_val + offset >= n_enroll:
+        raise ValueError(
+            "insufficient enrollment data after validation/calibration reservations"
+        )
     return {
-        "train": refs(ix[n_val:n_enroll]),
+        **(
+            {"calibration": refs(ix[n_val : n_val + offset])}
+            if separate_calibration
+            else {}
+        ),
+        "train": refs(ix[n_val + offset : n_enroll]),
         "validation": refs(ix[:n_val]),
         "genuine": refs(test[:n_pos]),
         "impostor": [neg[i] for i in chosen],

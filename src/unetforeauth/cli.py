@@ -11,6 +11,7 @@ import torch
 
 from .data import demo, load_users, pack
 from .metrics import compare_paired, evaluate
+from .reporting import source_info, host_info, cohort
 from .train import Config, dump, fit_user, restore
 
 
@@ -46,32 +47,21 @@ def run(args):
             "numpy": np.__version__,
             "device": args.device,
             "threads": torch.get_num_threads(),
+            "host": host_info(args.device),
+            "data": source_info(args.data, args.collection_metadata),
             "config": asdict(c),
         },
     )
     report = {}
     for owner in selected:
-        report[owner] = fit_user(users, owner, c, args.device, out / owner)["offline"]
-        print(f"{owner}: offline fold EER={report[owner]['eer']:.4f}", flush=True)
-    # Macro average across subjects (not pooled windows); sample SD uses n-1.
-    summary = {
-        k: {
-            "mean": float(np.mean([r[k] for r in report.values()])),
-            "sd": float(np.std([r[k] for r in report.values()], ddof=1))
-            if len(report) > 1
-            else None,
-        }
-        for k in next(iter(report.values()))
-    }
-    dump(
-        out / "cohort.json",
-        {
-            "per_user": report,
-            "macro": summary,
-            "units": "fractions",
-            "users": len(report),
-        },
-    )
+        report[owner] = fit_user(users, owner, c, args.device, out / owner)
+        r = report[owner]
+        print(
+            f"{owner}: genuine-mean FAR={r['legitimate_mean']['far']:.4f}, "
+            f"FRR={r['legitimate_mean']['frr']:.4f}; offline EER={r['offline']['eer']:.4f}",
+            flush=True,
+        )
+    dump(out / "cohort.json", cohort(report))
 
 
 def paired(args):
@@ -107,13 +97,18 @@ def main(argv=None):
     a.add_argument("--owner", default="all")
     a.add_argument("--device", default="cpu")
     a.add_argument("--config")
+    a.add_argument(
+        "--collection-metadata",
+        metavar="JSON",
+        help="Optional nonidentifying source hardware/app metadata (JSON file)",
+    )
     a.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     a = sp.add_parser("paired", help="two-sided paired Wilcoxon with Holm correction")
     a.add_argument("--reference", required=True)
     a.add_argument("--alternative", action="append", required=True)
     a = sp.add_parser(
         "evaluate",
-        help="score external baselines using local .npz vectors (lower = more genuine)",
+        help="score external .npz genuine/impostor vectors plus genuine calibration (or validation) scores; lower = more genuine",
     )
     a.add_argument("--scores", required=True)
     a.add_argument("--folds", type=int, default=5)
@@ -145,7 +140,9 @@ def main(argv=None):
             result = evaluate(
                 data["genuine"],
                 data["impostor"],
-                data["validation"],
+                data["calibration"]
+                if "calibration" in data.files
+                else data["validation"],
                 args.folds,
                 args.seed,
             )
