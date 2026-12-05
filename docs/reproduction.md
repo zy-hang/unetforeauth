@@ -1,46 +1,53 @@
-# 复现协议与审稿问题对照
+# Data preparation and evaluation
 
-这是按修订稿编写的研究参考实现，并非从原训练仓库恢复。公开材料不足以确定所有配置：下面将论文规定的步骤、实现选择、需要额外证据的项目分开。R1/R2 指审稿人，后缀为问题编号。只保留技术要点，不公开审稿原文。
+## Input conventions
 
-## 1. 从 100 Hz 传感器到一个认证决定
+Every model consumes six channels in this order: `ax, ay, az, gx, gy, gz`. Each subject has a floating-point NumPy file of shape `[number_of_windows, 200, 6]`. A run uses the first `m+p` points of each base window. Preprocessing preserves session boundaries. Do not concatenate different people, sessions or activities to fill short windows.
 
-1. `data.py`：对同一参与者、同一会话的六轴数据取 200 点不重叠基础窗。每次试验截取前 n=m+p 点。按论文对基础窗随机划分，而非把重叠切片打散。随机窗划分不等于跨会话、跨设备或跨任务泛化，若研究这些命题应另设协议。
-2. `encoding.py`（IV-B、V-A/C；R1.1、1.2、1.8、R2.1）：沿时间轴、逐窗逐通道做 min–max。前 m 点独立构造输入；采满 n 点再单独构造目标。不能从整窗 GAF 直接裁出左上角作为输入。常量轴在本实现映射为零（论文未指定），真实设备持续恒值/缺失应在入库前检查。
-3. 设 x 为归一化值，s 为 sqrt(1−x²)。GASF 为 xxᵀ−ssᵀ；GADF 为 sxᵀ−xsᵀ。默认 GASF、[0,1]。零填充未来行、未来列及两个交叉块；预测相关面积为 1−(m/n)²。100+20 时约 30.6%，不是只算右下角的 2.8%。GADF 反对称、对角为零不等于原序列不可恢复；代码不把观测到的表现差异硬编码成模型性质。
-4. `model.py`（图 3、表 I/II；R2.2）：各尺度 32/64/128/256/512 通道，四次下采样；每块两次 3×3 卷积、BN 和 ReLU；解码使用 2×2 转置卷积、补齐、跨层拼接、双卷积，末层为线性 1×1。n=200 的瓶颈 12×12 不是固定尺寸；n=120 也可运行。AE 无跨层连接；ResNet-AE 仅块内相加，没有编码器→解码器连接。未给原控制组逐层权重和配置，二者均为受控重实现。无 GAF 消融选择同深度 1-D U-Net，而不伪称原实现。
-5. `train.py`（VI-A）：按用户训练；Adam 0.001，指数衰减 0.97/epoch，最多 100 epoch，验证 10 轮未改善即停，恢复最优权重。目标是整个输出的无权均方误差，不另加预测权重。批次损失用于反传；每个窗口的误差独立用于阈值。
-6. `runtime.py`：t1 缓存本次前缀和预测；t2 拼接本次后缀生成评分参考，不用训练参考图。分数低于阈值才通过，相等即拒绝。默认感知 1.2 秒；t1 后的推理可与剩余 0.2 秒采样重叠。这是行为判别组件，而非完整锁屏、可信采集或身份注册系统。
+### Public data adapters
 
-## 2. 阈值是谁的、用谁的数据确定
+Download and extract a dataset using the [official links in the README](../README.md#datasets). Keep the original files and the prepared arrays outside version control.
 
-| 报告字段 | 数据和解释 |
+- **UCI HAR:** the [publisher](https://archive.ics.uci.edu/dataset/240/human+activity+recognition+using+smartphones) provides 128-sample, 50 Hz windows with 50% overlap. The adapter uses `total_acc_{x,y,z}` and `body_gyro_{x,y,z}`, with the subject and activity labels from the same split. Within each contiguous subject/activity run, it retains every other source window so adjacent retained windows do not overlap. It interpolates the first two seconds of each retained frame onto a 100 Hz grid; it never stitches frames. Both vendor splits provide subjects; the authentication experiment uses its own per-user enrollment/test partition, not the vendor activity-classification task.
+- **WISDM:** the [publisher](https://archive.ics.uci.edu/dataset/507/wisdm+smartphone+and+smartwatch+activity+and+biometrics+dataset) supplies raw accelerometer and gyroscope streams at nominally 20 Hz. The adapter uses phone recordings, pairs the same subject and activity, and splits on activity changes, time reversals, or gaps greater than 250 ms. It interpolates both streams only inside their common time interval. It never extrapolates, joins across gaps or uses a row number as a timestamp. Use the raw nanosecond timestamps, not the precomputed activity feature tables.
+- **Scope:** the 100 Hz grid preserves a common sensing duration but does not recover high-frequency motion absent in either public source. Record the dataset, original sampling rate and number of retained subjects when reporting results. Do not compare public-cohort metrics directly to the private smartphone cohort as if they were the same experiment.
+- **Own data:** use `unetforeauth pack`. For each pseudonymous subject, it takes complete, non-overlapping 200-sample windows in chronological filename order, up to 3,000 windows. Check units, axis order, timestamps and device faults before import. The five-fold default needs at least 50 base windows per enrolled user and an adequate pool of other-user samples.
+
+## Training and scoring
+
+Each enrolled user has an independent U-Net. The random split assigns 80% of that user's windows to enrollment, of which 10% are reserved for early stopping. Other users supply unseen impostor windows for evaluation, never for fitting the network. The genuine-to-impostor test ratio is 2:1. This is a window-level protocol, not a cross-session or cross-device test.
+
+At the end of the observed prefix, min-max normalization is applied independently per axis using only that prefix. The six GAF planes occupy the upper-left `m x m` block; all future rows and columns are zero. After the remaining samples arrive, the completed window is normalized independently to form the target. Scoring uses the unweighted mean squared error over all six full planes, including the two observed/future cross blocks. A score strictly below the user-specific threshold is accepted; equality is rejected.
+
+The default model uses 32, 64, 128, 256 and 512 encoder channels. The training configuration in `configs/paper.json` uses Adam, an initial learning rate of 0.001, exponential decay of 0.97 per epoch, and up to 100 epochs with patience 10. The lowest genuine validation-loss checkpoint is restored before evaluation.
+
+## Reading a threshold report
+
+| Field | Meaning |
 |---|---|
-| `offline`、`offline_folds` | 同一用户的测试分数分为五个分层折，每折在两类分数上选择最接近 FAR=FRR 的可达阈值，再报告该折工作点。这是离线描述，不是独立部署准确率。离散并列用较低 FAR 决胜，EER 取两率均值。|
-| `tau_base`、`sensitivity` | 本实现用五个阈值的算术均值作基准（原文只说聚合）。在固定分数上乘 0.90/0.95/1/1.05/1.10 得到 FAR/FRR/Accuracy/F1。与折内指标不必完全相等。|
-| `crossfit` | 扩展检查：每次用其余四折选阈值，仅对留出折作决定，汇总混淆计数。即使交叉拟合，校准仍需要其他人分数。|
-| `legitimate_only` | 额外的可实施示例：取本人 enrollment 验证误差的预设分位数（默认 95%）。绝不使用冒充者来调分位数。该验证子集也用于早停；不是完全独立的校准集。正式评估应另留校准数据。此方法和“本人均值阈值”都不是论文 EER 指标的来源。|
+| `offline`, `offline_folds` | Descriptive EER operating points from both genuine and impostor scores within each fold. The discrete threshold minimizes the absolute FAR–FRR gap; ties favor lower FAR. |
+| `tau_base`, `sensitivity` | Mean of the fold thresholds and metrics at 90%, 95%, 100%, 105% and 110% of that value. |
+| `crossfit` | Threshold estimated on the other folds and applied to held-out decisions. Calibration still needs examples from other users. |
+| `legitimate_only` | An additional calibration option: a preset quantile (default 0.95) of the enrolled user's validation errors, without impostor scores. That subset is also used for early stopping. |
 
-对应 R1.3、R2.3。每个用户单独校准；Accuracy/F1 受正负比例影响，不可直接外推到真实设备。EER 的离散处理、阈值汇总、随机种子、折成员都可能改变数值，不能仅凭汇总表还原原始分数。
+## Experiment entry points
 
-## 3. 实验索引（以实验名称为准）
-
-PDF 的表 V/VI 标题与部分正文及回复中的引用互换，脚本用实验名而非歧义表号。
-
-| 章节/问题 | 入口及核验方式 |
+| Question | Entry point |
 |---|---|
-| VI-B/C，R1.1 | `sweep.py observed/horizon/forecast`；`fixed-time` 使用 120+0 对 100+20、180+0 对 160+20；p=0 必须重新训练，不是在预测模型上只忽略一块误差。|
-| VI-D/E，R1.8 | `encoding` 运行 GASF/GADF × 两个数值范围；`raw` 对比 1-D 原始序列模型与 GAF 图像模型。|
-| VI-F，R1.4、R2.2/2.5 | `ae` 和 `architecture`。架构对照使用 m=100,p=100；两种 AE 不接入 UNet 的跨层连接。外部第三方方法不使用名称相似的占位模型。|
-| VI-G | `volume` 使用 m=180,p=20，enrollment 规模 1200 到 2400，步长 200；在固定真实测试池上按 80:20 比例取子集。库显式把体量解释为早停切分前的训练数据。|
-| VI-H；R1.3/R2.3 | 每个 `report.json` 的阈值扫描、真实用户校准示例以及交叉拟合结果。|
-| VI-I；R1.5、R2.6 | `scripts/robustness.py` 在离线留出样本上做固定阈值的噪声敏感性评估；与未见他人的零努力测试分开。没有真人模仿、生成式模仿、重放或传感器注入实验，不证明对这些威胁有效。|
-| VI-A、VI-F；R1.9 | `paired` 接受各模型的逐用户 EER：双侧配对 Wilcoxon + Holm 校正。不能从均值/标准差推出 p 值；CALL 按稿件仅描述，不进入显著性检验。|
-| V-D、VI-J；R1.2/1.7、R2.4 | `export` 导出指定用户网络；`profile` 实测主机各阶段并计算重叠后的估计延迟。`scripts/energy.py` 汇总另行采集的手机原始记录。没有 Redmi K80 设备实测就不能声称复现其延迟、内存或电量。|
-| II、VI-A、VII；R1.5/1.6/1.7/1.10 | 不捆绑个人轨迹、身份对应表或生物特征权重；训练无需他人数据，不意味着上传归一化本人传感器数据没有隐私风险。HMOG 不是本研究的采集 App。本软件不对数据授权、伦理审批或部署安全作保证。|
+| How does the sensing window affect performance? | `scripts/sweep.py observed` or `horizon` |
+| Does forecasting help for the same sensing duration? | `fixed-time`: compare 120+0 with 100+20, and 180+0 with 160+20; retrain each configuration. |
+| What do encoding and skip connections contribute? | `encoding` compares GASF/GADF and two normalization ranges; `raw` uses a 1-D control. `ae` and `architecture` compare the U-Net, plain AE and residual AE. |
+| How much enrollment data is needed? | `volume` sweeps enrollment volume before validation reservation. |
+| Are differences paired by enrolled user? | `unetforeauth paired` runs a two-sided signed-rank test with Holm correction on matched per-user EERs. |
+| How sensitive are scores to sensor noise? | `scripts/robustness.py` compares held-out genuine windows before and after perturbation. These are noise-sensitivity measurements, not human imitation trials. |
 
-## 4. 外部比较和硬件测量
+A scalar-score external baseline can use `unetforeauth evaluate --scores scores.npz` with 1-D `genuine`, `impostor` and `validation` arrays; smaller scores must indicate more genuine-like windows. Use identical splits for comparisons. External baseline training code and results are not bundled.
 
-- 表 XII 中 TimesNet、Informer、Transformer、Memto、Anomaly Transformer、MAuGANs、CALL 没有随附件提供原实验适配代码、超参数、权重或逐窗分数。此仓库不声称复现这些训练；它们和本地实现的 AE/ResNet-AE 分开。运行外部方法时保存相同受试者、split.json 中的基础窗 ID 及传感器通道；对重建基线给足相同的 200 点完整窗。CALL 还需要磁力计和联合判据，不能用本工程六轴输入和一个标量阈值冒充。表 XIV 跨数据集的文献结果不是受控对照。
-- 对具有标量误差的基线，将同顺序逐窗分数保存为含 `genuine`、`impostor`、`validation` 三个一维向量的 NPZ；方向统一为越小越像本人。`unetforeauth evaluate --scores scores.npz` 可复用口径；不要反推或生成“原始分数”来匹配表格。
-- 端侧核验：导出 batch=1 网络，按模型参数准备输入、输出及本人阈值；对同一组测试窗口比较手机和 Python 的数值。分别计时前缀编码、推理、完整编码、评分，并记录感知周期和峰值内存。不把感知与全部计算简单相加。电量使用同机、同亮度 50%、每次满电、每组 150 分钟（20 分钟阅读+5 分钟空闲，循环六次），开启/关闭各五次。只有真实成对测量才可报告电量百分点差。
-- 没有原始 70 人数据、划分/随机种子、外部基线记录及真机日志，本仓库无法验证原稿中任何性能表的数值。测试验证的是形状、因果性、阈值口径与工程可运行性。
+## Export and timing
+
+```sh
+unetforeauth export --model runs/har/har-01/model.pt --out runs/har/network.pt2
+unetforeauth profile --model runs/har/har-01/model.pt --repeats 100
+```
+
+The exported network accepts a batch of one encoded input at its configured size. The host application must supply prefix preprocessing, the complete-window target and the enrolled user's threshold. Optional `--format xnnpack` requires a compatible ExecuTorch environment. `profile` measures the local host, not phone latency. `scripts/energy.py` summarizes separately collected, paired battery measurements; it does not simulate them.
