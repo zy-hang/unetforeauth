@@ -27,8 +27,7 @@ def measure(trial, data, seed=42):
     samples = RawWindows(load_users(data), refs, c.m + c.p)
     rng = np.random.default_rng(seed)
     order = rng.permutation(len(samples))
-    # A matched clean/noisy design on the same held-out windows isolates
-    # sensitivity. It is not the manuscript's mixed-class simulated test set.
+    # Pair each noisy measurement with its clean window and keep the threshold fixed.
     result = []
     for sigma in (0.0, 0.02, 0.04, 0.06, 0.08, 0.10):
         clean_scores = []
