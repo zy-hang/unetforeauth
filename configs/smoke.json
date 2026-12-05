@@ -1,0 +1,6 @@
+{
+  "m": 20, "p": 4, "kind": "gasf", "value_range": "unit",
+  "architecture": "unet", "width": 2, "epochs": 2, "patience": 2,
+  "lr": 0.001, "decay": 0.97, "batch": 8, "seed": 42,
+  "folds": 5, "quantile": 0.95, "train_volume": null
+}
