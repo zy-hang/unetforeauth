@@ -13,6 +13,7 @@ runs/
 *.npy
 *.npz
 *.pt
+*.pt2
 *.pte
 *.onnx
 *.docx
