@@ -24,7 +24,7 @@ def test_har_selects_non_overlapping_windows_and_axes(tmp_path):
     out = np.stack(data["har-01"])
     assert out.shape == (2, 200, 6)
     np.testing.assert_allclose(out[1, 0, :], 128 + 1000 * np.arange(6))
-    assert out[0, -1, 0] == 99.5
+    assert out[0, -1, 0] == 99  # 1.99 s cannot use the future 2.00 s reading
 
 
 def test_wisdm_overlap_and_gap(tmp_path):
@@ -39,5 +39,7 @@ def test_wisdm_overlap_and_gap(tmp_path):
         (folder / f"data_1600_{sensor}_phone.txt").write_text("".join(lines))
     out = np.stack(dict(adapter["wisdm"](tmp_path))["wisdm-1600"])
     assert out.shape == (2, 200, 6)
-    np.testing.assert_allclose(out[:, 0, 0], [0.01, 5.01])
-    np.testing.assert_allclose(out[:, :, 0], out[:, :, 3])
+    np.testing.assert_allclose(out[:, 0, 0], [0, 5.0])
+    np.testing.assert_allclose(out[:, 0, 3], [0.01, 5.01])
+    # Unsynchronized clocks: each axis holds its own latest observation.
+    assert (np.abs(out[:, :, 0] - out[:, :, 3]) < 0.051).all()
