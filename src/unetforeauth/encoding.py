@@ -7,7 +7,7 @@ import torch.nn.functional as F
 def normalize(raw, value_range="unit"):
     """Min/max per example and channel, *only* over the supplied time axis.
 
-    R1.2/R2.1: never pass the complete window here when building model input.
+    The input encoder passes only the observed prefix to avoid future leakage.
     A constant axis has undefined min-max normalization; our explicit convention
     sets it to zero in either range. Do not discard valid extrema on other axes.
     """
@@ -27,7 +27,7 @@ def normalize(raw, value_range="unit"):
 def encode(raw, kind="gasf", value_range="unit"):
     """GASF cos(phi_i+phi_j) / GADF sin(phi_i-phi_j), without arccos.
 
-    R1.8: these are angular encodings, not ordinary real Gram inner products.
+    These angular encodings are not ordinary real Gram inner products.
     GADF is antisymmetric by construction; its zero diagonal alone does not
     imply that the complete min-max-normalized signal cannot be recovered.
     raw is the time-domain ablation: returns [B,C,T] instead of [B,C,T,T].

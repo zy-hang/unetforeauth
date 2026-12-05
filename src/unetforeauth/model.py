@@ -28,9 +28,8 @@ class AuthNet(nn.Module):
     """Linear 1x1 six-axis head: GASF can be negative even in the unit range.
 
     UNet alone concatenates encoder features. In ResNet-AE the additions
-    are local to each block, never encoder-to-decoder shortcuts (R2.2).
-    The raw-data control is the analogous 1-D implementation, an explicit
-    reproduction choice since the paper does not give its layer table.
+    are local to each block; there are no encoder-to-decoder shortcuts.
+    The time-domain control uses the same depth with 1-D operators.
     """
 
     def __init__(self, architecture="unet", kind="gasf", width=32):

@@ -48,7 +48,7 @@ def operating_point(genuine, impostor):
 
 
 def evaluate(genuine, impostor, heldout_legit, folds=5, seed=42, quantile=0.95):
-    """R1.3/R2.3: report distinct metrics, not an oracle presented as deployment.
+    """Report offline operating points and held-out calibration separately.
 
     1) Fold-specific EER operating points are *descriptive/offline*.
     2) Fit tau on K-1 folds; apply to the remaining fold, then join decisions.

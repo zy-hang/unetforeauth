@@ -38,7 +38,7 @@ def begin(model, prefix, future, kind="gasf", value_range="unit"):
 
 @torch.inference_mode()
 def finish(pending, later, tau):
-    """t2: compare ONLY with the continuation of the current window (R2.1).
+    """At t2, score the prediction against the completed current window.
     Session routing and timestamp continuity are caller responsibilities. Return
     a decision, never lock a real device. This is not a freshness protocol.
     """
