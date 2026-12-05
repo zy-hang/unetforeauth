@@ -5,6 +5,7 @@ third-party method is silently replaced with a similarly named architecture.
 """
 
 import argparse
+import json
 import shlex
 import subprocess
 from pathlib import Path
@@ -63,6 +64,7 @@ def main():
     p.add_argument("--owner", default="all")
     p.add_argument("--execute", action="store_true")
     args = p.parse_args()
+    runs = {}
     for c in variants(args.suite):
         name = "__".join(f"{k}-{v}" for k, v in c.items())
         command = [
@@ -84,6 +86,51 @@ def main():
         print(shlex.join(command), flush=True)
         if args.execute:
             subprocess.run(command, check=True)
+            path = Path(args.out) / args.suite / name / "cohort.json"
+            runs[name] = json.loads(path.read_text())
+    if args.execute and args.suite == "fixed-time":
+        directory = Path(args.out) / args.suite
+        (directory / "comparison.json").write_text(
+            json.dumps(fixed_time_report(runs), indent=2) + "\n"
+        )
+
+
+def fixed_time_report(runs):
+    from unetforeauth.metrics import compare_paired
+
+    deltas, summary = {}, {}
+    ids = None
+    for total, m in ((120, 100), (180, 160)):
+        control, forecast = runs[f"m-{total}__p-0"], runs[f"m-{m}__p-20"]
+        current = set(control["per_user"])
+        if (
+            not current
+            or current != set(forecast["per_user"])
+            or (ids is not None and ids != current)
+        ):
+            raise ValueError(
+                "fixed-time comparisons require identical enrolled subjects"
+            )
+        ids = current
+        name = f"{total}_samples"
+        # compare_paired subtracts alternatives from the reference zero vector.
+        deltas[name] = {
+            u: control["per_user"][u]["eer"] - forecast["per_user"][u]["eer"]
+            for u in ids
+        }
+        summary[name] = {
+            label: {k: v["macro"] for k, v in r["operating_points"].items()}
+            for label, r in [("reconstruction_only", control), ("forecast", forecast)]
+        }
+    return {
+        "units": "fractions",
+        "direction": "forecast EER minus reconstruction-only EER",
+        "macro_by_budget": summary,
+        "n_users": len(ids),
+        "paired_wilcoxon_holm": compare_paired({u: 0 for u in ids}, deltas)
+        if len(ids) > 1
+        else None,
+    }
 
 
 if __name__ == "__main__":

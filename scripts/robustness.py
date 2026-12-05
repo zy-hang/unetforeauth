@@ -13,17 +13,19 @@ import numpy as np
 import torch
 
 from unetforeauth.data import load_users
-from unetforeauth.encoding import training_pair, window_errors
+from unetforeauth.encoding import training_pair, protocol_error
 from unetforeauth.train import RawWindows, restore
 
 
 @torch.inference_mode()
-def measure(trial, data, seed=42):
+def measure(trial, data, seed=42, calibration="legitimate_mean"):
+    if calibration not in {"legitimate_mean", "legitimate_only"}:
+        raise ValueError("choose an enrollment-only threshold")
     trial = Path(trial)
     model, c = restore(trial / "model.pt")
     torch.set_num_threads(1)
     refs = json.loads((trial / "split.json").read_text())["genuine"]
-    tau = json.loads((trial / "report.json").read_text())["legitimate_only"]["tau"]
+    tau = json.loads((trial / "report.json").read_text())[calibration]["tau"]
     samples = RawWindows(load_users(data), refs, c.m + c.p)
     rng = np.random.default_rng(seed)
     order = rng.permutation(len(samples))
@@ -42,7 +44,9 @@ def measure(trial, data, seed=42):
             noisy = raw + sigma * span * torch.randn(raw.shape, generator=generator)
             for dest, values in ((clean_scores, raw), (stress_scores, noisy)):
                 x, y = training_pair(values, c.m, c.kind, c.value_range)
-                dest.extend(window_errors(model(x), y).tolist())
+                dest.extend(
+                    protocol_error(model(x), y, c.m, c.score_future_weight).tolist()
+                )
         a, b = np.array(clean_scores), np.array(stress_scores)
         result.append(
             {
@@ -55,7 +59,8 @@ def measure(trial, data, seed=42):
         )
     return {
         "scope": "sensor noise on genuine windows; not an attack FAR",
-        "calibration": "legitimate_only",
+        "calibration": calibration,
+        "tau": tau,
         "rows": result,
     }
 
@@ -64,5 +69,10 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--trial", required=True)
     p.add_argument("--data", required=True)
+    p.add_argument(
+        "--calibration",
+        choices=["legitimate_mean", "legitimate_only"],
+        default="legitimate_mean",
+    )
     a = p.parse_args()
-    print(json.dumps(measure(a.trial, a.data), indent=2))
+    print(json.dumps(measure(a.trial, a.data, calibration=a.calibration), indent=2))

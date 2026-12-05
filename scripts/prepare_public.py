@@ -1,6 +1,7 @@
 """Convert manually downloaded UCI HAR or WISDM phone recordings to subject arrays."""
 
 import argparse
+import json
 from collections import defaultdict
 from contextlib import ExitStack
 from itertools import groupby, zip_longest
@@ -17,6 +18,14 @@ CHANNELS = (
     "body_gyro_y",
     "body_gyro_z",
 )
+
+
+def causal_grid(grid, timestamps, values):
+    """Zero-order hold: never borrow a native sample later than the grid time."""
+    idx = np.searchsorted(timestamps, grid, side="right") - 1
+    if (idx < 0).any() or grid[-1] > timestamps[-1]:
+        raise ValueError("grid outside recording")
+    return values[idx]
 
 
 def har(root):
@@ -41,7 +50,7 @@ def har(root):
                 axes = [np.fromstring(line, sep=" ") for line in rows[2:]]
                 if any(len(x) != 128 or not np.isfinite(x).all() for x in axes):
                     raise ValueError(f"Invalid inertial frame for subject {key[0]}")
-                frame = np.stack([np.interp(GRID, times, x) for x in axes], axis=1)
+                frame = np.stack([causal_grid(GRID, times, x) for x in axes], axis=1)
                 data[f"har-{key[0]:02d}"].append(frame.astype("float32"))
     yield from sorted(data.items())
 
@@ -104,7 +113,7 @@ def wisdm(root):
                 start, end = max(at[0], gt[0]), min(at[-1], gt[-1])
                 for t0 in range(int(start), int(end - offset[-1]) + 1, 2_000_000_000):
                     frame = [
-                        np.interp(offset, t - t0, v[:, k])
+                        causal_grid(offset, t - t0, v[:, k])
                         for t, v in ((at, av), (gt, gv))
                         for k in range(3)
                     ]
@@ -122,16 +131,35 @@ def main():
     args = parser.parse_args()
     loader = har if args.dataset == "uci-har" else wisdm
     # The default five-fold protocol requires ten held-out genuine windows.
-    subjects = 0
+    subjects = skipped = windows_kept = 0
     args.out.mkdir(parents=True, exist_ok=False)
     for subject, frames in loader(args.root):
         if len(frames) < 50:
+            skipped += 1
             print(f"Skipping {subject}: only {len(frames)} complete windows")
             continue
         windows = np.asarray(frames[:3000], dtype="float32")
         np.save(args.out / f"{subject}.npy", windows, allow_pickle=False)
+        windows_kept += len(windows)
         subjects += 1
         print(f"{subject}: {len(windows)} windows")
+    (args.out / "source.json").write_text(
+        json.dumps(
+            {
+                "source": args.dataset,
+                "grid_hz": 100,
+                "nominal_source_hz": 50 if args.dataset == "uci-har" else 20,
+                "subjects_retained": subjects,
+                "subjects_skipped_too_short": skipped,
+                "windows_retained": windows_kept,
+                "cadence_check": "vendor frames; assumes 50 Hz"
+                if args.dataset == "uci-har"
+                else "timestamp order, overlap and gap checks; nominal 20 Hz",
+            },
+            indent=2,
+        )
+        + "\n"
+    )
     if subjects < 2:
         raise SystemExit(
             "Need at least two subjects with 50 complete windows each for evaluation."
