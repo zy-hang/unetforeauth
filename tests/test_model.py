@@ -1,4 +1,4 @@
-"""Contract tests for the revision's forecasting, normalization and model claims."""
+"""Tests for forecasting, normalization and model architecture."""
 
 import pytest
 import torch
